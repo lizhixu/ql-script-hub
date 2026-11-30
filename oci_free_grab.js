@@ -89,6 +89,8 @@ const settings = {
   proxyUrl: (env.OCI_PROXY || '').trim(),
 };
 
+let resolvedRegion = settings.region;
+
 if (settings.intervalMaxSeconds < settings.intervalMinSeconds) {
   settings.intervalMaxSeconds = settings.intervalMinSeconds;
 }
@@ -96,13 +98,14 @@ if (settings.intervalMaxSeconds < settings.intervalMinSeconds) {
 main().catch(async (error) => {
   log(`❌ [致命错误] ${error.message}`);
   if (settings.notifyEnabled && !settings.dryRun && !settings.listResources) {
-    await pushNotify('Oracle 抢机脚本异常终止', `区域：${settings.region}\n原因：${error.message}`);
+    await pushNotify('Oracle 抢机脚本异常终止', `区域：${resolvedRegion}\n原因：${error.message}`);
   }
   process.exitCode = 1;
 });
 
 async function main() {
   const auth = loadOciAuth();
+  resolvedRegion = auth.region;
   const compartmentId = settings.compartmentId || auth.tenancyId;
   const shapes = parseShapesConfig();
 
@@ -177,6 +180,7 @@ async function main() {
     subnetId,
     sshPublicKey,
     imageCache,
+    initialActive: activeInstances,
   });
 }
 
@@ -188,13 +192,22 @@ async function runGrabLoop({
   subnetId,
   sshPublicKey,
   imageCache,
+  initialActive,
 }) {
   const startTime = Date.now();
   const maxRunMs = settings.maxRunMinutes > 0 ? settings.maxRunMinutes * 60 * 1000 : 0;
   const disabledShapes = new Set();
   let attempt = 0;
+  let pairCursor = 0;
+  const triedPairs = new Set();
+  let consecutiveRateLimits = 0;
+  let latestActive = Array.isArray(initialActive) ? [...initialActive] : [];
 
   while (true) {
+    if (settings.maxAttempts > 0 && attempt >= settings.maxAttempts) {
+      log(`🛑 [结束] 已达到最大尝试次数 (${settings.maxAttempts})，退出`);
+      return;
+    }
     if (maxRunMs > 0 && Date.now() - startTime >= maxRunMs) {
       log(`⏱️ [结束] 已达到单次最长运行时间 (${settings.maxRunMinutes} 分钟)，等待下次 cron 调度`);
       return;
@@ -205,124 +218,119 @@ async function runGrabLoop({
       throw new Error('所有配置的目标机型均因配额上限或参数问题无法继续尝试');
     }
 
-    // 每次循环前检查一次现有实例，避免多进程或上次超时成功导致重复创建
-    const latestActive = (await listInstances(auth, compartmentId)).filter((item) =>
-      ACTIVE_STATES.has(item.lifecycleState),
-    );
-    if (settings.stopIfExists && hasReachedTarget(latestActive, shapes)) {
-      log('✅ [完成] 检测到目标实例已存在，停止抢机');
-      return;
-    }
-
-    let hitRateLimit = false;
-    let createdInRound = false;
-
+    const pairs = [];
     for (const ad of ads) {
       for (const spec of activeShapes) {
-        if (settings.maxAttempts > 0 && attempt >= settings.maxAttempts) {
-          log(`🛑 [结束] 已达到最大尝试次数 (${settings.maxAttempts})，退出`);
-          return;
-        }
-        if (maxRunMs > 0 && Date.now() - startTime >= maxRunMs) {
-          log(`⏱️ [结束] 已达到单次最长运行时间 (${settings.maxRunMinutes} 分钟)，退出`);
-          return;
-        }
-
-        attempt += 1;
-        const specLabel = formatShapeSpec(spec);
-        const image = imageCache.get(specLabel);
-        const instanceName = buildInstanceName(latestActive);
-        const payload = buildLaunchPayload({
-          compartmentId,
-          availabilityDomain: ad,
-          subnetId,
-          sshPublicKey,
-          spec,
-          imageId: image.id,
-          displayName: instanceName,
-        });
-
-        log(`🔄 [尝试 #${attempt}] AD=${ad} | 机型=${specLabel} | 名称=${instanceName}`);
-
-        try {
-          const created = await ociJson(auth, 'iaas', 'POST', '/20160918/instances', payload);
-          log(`🎉 [成功] 实例已创建！OCID=${created.id} | 状态=${created.lifecycleState}`);
-          latestActive.push(created);
-          createdInRound = true;
-
-          const ipInfo = await waitForInstancePublicIp(auth, compartmentId, created.id);
-          const sshUser = inferSshUser(image.displayName);
-          const matchedNow = countMatchedInstances(latestActive, shapes);
-          const progressTitle =
-            settings.targetCount > 1
-              ? `🎉 Oracle 抢机成功 (${matchedNow}/${settings.targetCount})`
-              : '🎉 Oracle Free Tier 抢机成功！';
-          const successLines = [
-            `区域：${auth.region}`,
-            `可用域：${ad}`,
-            `名称：${created.displayName || instanceName}`,
-            `机型：${specLabel}`,
-            `系统：${image.displayName}`,
-            `进度：${matchedNow}/${settings.targetCount}`,
-            `OCID：${created.id}`,
-            ipInfo.publicIp ? `公网IP：${ipInfo.publicIp}` : '公网IP：暂未分配成功，请稍后在控制台查看',
-            ipInfo.privateIp ? `私网IP：${ipInfo.privateIp}` : '',
-            ipInfo.publicIp ? `SSH连接：ssh ${sshUser}@${ipInfo.publicIp}` : '',
-          ].filter(Boolean);
-
-          log(`📌 [实例信息]\n${successLines.join('\n')}`);
-          if (settings.notifyEnabled) {
-            await pushNotify(progressTitle, successLines.join('\n'));
-          }
-
-          if (!settings.stopIfExists || hasReachedTarget(latestActive, shapes)) {
-            log(`✅ [完成] 已达成目标数量 (${matchedNow}/${settings.targetCount})，停止抢机`);
-            return;
-          }
-
-          log(`🔄 [继续] 当前已获取 ${matchedNow}/${settings.targetCount} 台，趁有库存立即尝试下一台...`);
-          await sleep(randomInt(3000, 6000));
-          break;
-        } catch (error) {
-          const action = classifyLaunchError(error);
-          if (action === 'capacity') {
-            log(`⏳ [库存不足] ${specLabel} @ ${ad}: ${error.message}`);
-          } else if (action === 'rate_limit') {
-            hitRateLimit = true;
-            log(`⚠️ [触发限流 429] ${error.message}，本轮将增加退避等待`);
-            break;
-          } else if (action === 'transient') {
-            log(`⚠️ [临时错误] ${error.status || ''} ${error.code || ''}: ${error.message}`);
-          } else if (action === 'shape_limit') {
-            log(`🚫 [机型受限/跳过] ${specLabel}: ${error.code || error.status} - ${error.message}`);
-            disabledShapes.add(specLabel);
-          } else {
-            throw error;
-          }
-        }
-
-        // 同一轮中多机型/多 AD 之间短暂停顿，降低 429 概率
-        if (activeShapes.length > 1 || ads.length > 1) {
-          await sleep(randomInt(2000, 5000));
-        }
-      }
-
-      if (hitRateLimit || createdInRound) {
-        break;
+        pairs.push({ ad, spec });
       }
     }
 
-    if (createdInRound && !hitRateLimit) {
-      continue;
+    // 每完成一轮整圈后刷新一次现有实例，避免多进程或上次超时成功导致重复创建
+    if (attempt > 0 && attempt % pairs.length === 0) {
+      latestActive = (await listInstances(auth, compartmentId)).filter((item) =>
+        ACTIVE_STATES.has(item.lifecycleState),
+      );
+      if (settings.stopIfExists && hasReachedTarget(latestActive, shapes)) {
+        log('✅ [完成] 检测到目标实例已存在，停止抢机');
+        return;
+      }
     }
 
-    if (!settings.loop) {
-      log('ℹ️ [结束] OCI_LOOP=false，单次扫描完成');
+    const index = pairCursor % pairs.length;
+    pairCursor += 1;
+    const { ad, spec } = pairs[index];
+
+    attempt += 1;
+    const specLabel = formatShapeSpec(spec);
+    triedPairs.add(`${ad}|${specLabel}`);
+    const image = imageCache.get(specLabel);
+    const instanceName = buildInstanceName(latestActive);
+    const payload = buildLaunchPayload({
+      compartmentId,
+      availabilityDomain: ad,
+      subnetId,
+      sshPublicKey,
+      spec,
+      imageId: image.id,
+      displayName: instanceName,
+    });
+
+    log(`🔄 [尝试 #${attempt}] AD=${ad} | 机型=${specLabel} | 名称=${instanceName}`);
+
+    let hitRateLimit = false;
+
+    try {
+      const created = await ociJson(auth, 'iaas', 'POST', '/20160918/instances', payload);
+      consecutiveRateLimits = 0;
+      log(`🎉 [成功] 实例已创建！OCID=${created.id} | 状态=${created.lifecycleState}`);
+      latestActive.push(created);
+
+      const ipInfo = await waitForInstancePublicIp(auth, compartmentId, created.id);
+      const sshUser = inferSshUser(image.displayName);
+      const matchedNow = countMatchedInstances(latestActive, shapes);
+      const progressTitle =
+        settings.targetCount > 1
+          ? `🎉 Oracle 抢机成功 (${matchedNow}/${settings.targetCount})`
+          : '🎉 Oracle Free Tier 抢机成功！';
+      const successLines = [
+        `区域：${auth.region}`,
+        `可用域：${ad}`,
+        `名称：${created.displayName || instanceName}`,
+        `机型：${specLabel}`,
+        `系统：${image.displayName}`,
+        `进度：${matchedNow}/${settings.targetCount}`,
+        `OCID：${created.id}`,
+        ipInfo.publicIp ? `公网IP：${ipInfo.publicIp}` : '公网IP：暂未分配成功，请稍后在控制台查看',
+        ipInfo.privateIp ? `私网IP：${ipInfo.privateIp}` : '',
+        ipInfo.publicIp ? `SSH连接：ssh ${sshUser}@${ipInfo.publicIp}` : '',
+      ].filter(Boolean);
+
+      log(`📌 [实例信息]\n${successLines.join('\n')}`);
+      if (settings.notifyEnabled) {
+        await pushNotify(progressTitle, successLines.join('\n'));
+      }
+
+      if (!settings.stopIfExists || hasReachedTarget(latestActive, shapes)) {
+        log(`✅ [完成] 已达成目标数量 (${matchedNow}/${settings.targetCount})，停止抢机`);
+        return;
+      }
+
+      log(`🔄 [继续] 当前已获取 ${matchedNow}/${settings.targetCount} 台，间隔冷却后继续抢下一台...`);
+    } catch (error) {
+      const action = classifyLaunchError(error);
+      if (action === 'capacity') {
+        consecutiveRateLimits = 0;
+        log(`⏳ [库存不足] ${specLabel} @ ${ad}: ${error.message}`);
+      } else if (action === 'rate_limit') {
+        hitRateLimit = true;
+        consecutiveRateLimits += 1;
+        log(`⚠️ [触发限流 429] ${specLabel} @ ${ad}: ${error.message}，将退避等待并轮换下一目标`);
+      } else if (action === 'transient') {
+        consecutiveRateLimits = 0;
+        log(`⚠️ [临时错误] ${error.status || ''} ${error.code || ''}: ${error.message}`);
+      } else if (action === 'shape_limit') {
+        consecutiveRateLimits = 0;
+        log(`🚫 [机型受限/跳过] ${specLabel}: ${error.code || error.status} - ${error.message}`);
+        disabledShapes.add(specLabel);
+        if (shapes.every((s) => disabledShapes.has(formatShapeSpec(s)))) {
+          throw new Error('所有配置的目标机型均因配额上限或参数问题无法继续尝试');
+        }
+      } else {
+        throw error;
+      }
+    }
+
+    if (
+      !settings.loop &&
+      pairs.every((p) => triedPairs.has(`${p.ad}|${formatShapeSpec(p.spec)}`))
+    ) {
+      log('ℹ️ [结束] OCI_LOOP=false，所有目标单次扫描完成');
       return;
     }
 
+    const baseRateWait = settings.rateLimitWaitSeconds + Math.min(180, Math.max(0, consecutiveRateLimits - 1) * 30);
     const waitSec = hitRateLimit
-      ? settings.rateLimitWaitSeconds + randomInt(5, 30)
+      ? baseRateWait + randomInt(5, 25)
       : randomInt(settings.intervalMinSeconds, settings.intervalMaxSeconds);
 
     if (maxRunMs > 0 && Date.now() - startTime + waitSec * 1000 >= maxRunMs) {
@@ -330,7 +338,7 @@ async function runGrabLoop({
       return;
     }
 
-    log(`💤 [等待] ${waitSec} 秒后继续下一轮...`);
+    log(`💤 [等待] ${waitSec} 秒后尝试下一目标...`);
     await sleep(waitSec * 1000);
   }
 }
@@ -658,18 +666,22 @@ function printExistingSummary(activeInstances) {
 
 async function printServiceLimitsSummary(auth) {
   try {
-    const items = await ociJson(
-      auth,
-      'limits',
-      'GET',
-      `/20190729/limitValues?compartmentId=${encodeURIComponent(auth.tenancyId)}&serviceName=compute&limit=100`,
-    );
-    const targetNames = new Set([
+    const targetNames = [
       'standard-a1-core-count',
       'standard-a1-memory-count',
       'standard-e2-micro-core-count',
-    ]);
-    const matched = (items || []).filter((item) => targetNames.has(item.name));
+    ];
+    const groups = await Promise.all(
+      targetNames.map((name) =>
+        ociJson(
+          auth,
+          'limits',
+          'GET',
+          `/20190729/limitValues?compartmentId=${encodeURIComponent(auth.tenancyId)}&serviceName=compute&name=${encodeURIComponent(name)}`,
+        ),
+      ),
+    );
+    const matched = groups.flat().filter(Boolean);
     if (!matched.length) {
       return;
     }
@@ -920,8 +932,11 @@ function resolveUserDataForSpec(spec) {
       `  dd if=/dev/zero of=/swapfile bs=1M count=${settings.swapMb} status=none || true`,
       '  chmod 600 /swapfile || true',
       '  command -v chcon >/dev/null 2>&1 && chcon -t swapfile_t /swapfile >/dev/null 2>&1 || true',
-      '  mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile >/dev/null 2>&1 || true',
-      `  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab`,
+      '  if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile >/dev/null 2>&1; then',
+      `    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab`,
+      '  else',
+      '    rm -f /swapfile || true',
+      '  fi',
       'fi',
     );
   }
@@ -933,6 +948,9 @@ function resolveUserDataForSpec(spec) {
   }
   if (settings.enableBbr) {
     lines.push(
+      'modprobe tcp_bbr >/dev/null 2>&1 || true',
+      'mkdir -p /etc/modules-load.d',
+      "echo 'tcp_bbr' > /etc/modules-load.d/99-oci-bbr.conf",
       "printf 'net.core.default_qdisc=fq\\nnet.ipv4.tcp_congestion_control=bbr\\n' >> /etc/sysctl.d/99-oci-opt.conf",
     );
   }
@@ -1048,8 +1066,17 @@ function inferSshUser(imageName) {
   return 'opc';
 }
 
+const OCI_SUBDOMAIN_SERVICES = new Set(['limits']);
+
+function resolveServiceHost(service, region) {
+  if (OCI_SUBDOMAIN_SERVICES.has(service)) {
+    return `${service}.${region}.oci.${settings.realmDomain}`;
+  }
+  return `${service}.${region}.${settings.realmDomain}`;
+}
+
 async function ociJson(auth, service, method, pathWithQuery, bodyObj = null) {
-  const host = `${service}.${auth.region}.${settings.realmDomain}`;
+  const host = resolveServiceHost(service, auth.region);
   const upperMethod = method.toUpperCase();
   const bodyStr = bodyObj !== null ? JSON.stringify(bodyObj) : '';
   const bodyBuf = bodyStr ? Buffer.from(bodyStr, 'utf8') : Buffer.alloc(0);
@@ -1247,7 +1274,8 @@ async function pushNotify(title, content) {
 
 function log(message) {
   const now = new Date();
-  const ts = now.toISOString().replace('T', ' ').slice(0, 19);
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+  const ts = local.toISOString().replace('T', ' ').slice(0, 19);
   console.log(`[${ts}] ${message}`);
 }
 
