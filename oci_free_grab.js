@@ -305,7 +305,13 @@ async function runGrabLoop({
       } else if (action === 'rate_limit') {
         hitRateLimit = true;
         consecutiveRateLimits += 1;
-        log(`⚠️ [触发限流 429] ${specLabel} @ ${ad}: ${error.message}，将退避等待并轮换下一目标`);
+        if (pairs.length > 1 && consecutiveRateLimits === 1) {
+          // 首次限流后保留当前目标，避免始终把长退避后的首个窗口让给前一个机型（相位锁定）
+          pairCursor -= 1;
+          log(`⚠️ [触发限流 429] ${specLabel} @ ${ad}: ${error.message}，退避后将重试当前目标`);
+        } else {
+          log(`⚠️ [触发限流 429] ${specLabel} @ ${ad}: ${error.message}，将退避等待并轮换下一目标`);
+        }
       } else if (action === 'transient') {
         consecutiveRateLimits = 0;
         log(`⚠️ [临时错误] ${error.status || ''} ${error.code || ''}: ${error.message}`);
