@@ -163,6 +163,84 @@
 
 ---
 
+### 🌐 Vortexa Free Hosting 领取 (`vortexa_free_claim.js`)
+
+> cron: `1,11,21,31,41,51 * * * *`
+
+| 变量名 | 必填 | 说明 | 示例 |
+|--------|:----:|------|------|
+| `VORTEXA_LOGIN` | ✅ | 登录邮箱/账号和密码，用最后一个 `@` 隔开 | `user@qq.com@password` |
+| `VORTEXA_ACCOUNT` | ❌ | 登录邮箱/账号（备用） | `user@qq.com` |
+| `VORTEXA_PASSWORD` | ❌ | 登录密码（备用） | `mypassword` |
+| `VORTEXA_TOKEN` | ❌ | Authorization: Bearer 后面的 access token（备用） | `eyJhbGciOi...` |
+| `VORTEXA_REFRESH` | ❌ | openbot_refresh 的值（备用） | `abc123...` |
+| `VORTEXA_COOKIE` | ❌ | 完整 Cookie，包含 openbot_refresh 也可以 | `openbot_refresh=xxx;...` |
+| `VORTEXA_FINGERPRINT` | ❌ | X-Fingerprint 的值，不填时自动生成 32 位十六进制 | `a1b2c3d4...` |
+| `VORTEXA_USER_AGENT` | ❌ | 浏览器 UA，不填时自动生成 Windows Chrome UA | `Mozilla/5.0 ...` |
+| `VORTEXA_LOGIN_FIELD` | ❌ | 登录字段名，邮箱用 `email`，非邮箱用 `username`；也可设 `login` / `identifier` | `email` |
+| `VORTEXA_PRODUCT_ID` | ❌ | 指定产品 ID | `123` |
+| `VORTEXA_PLAN_ID` | ❌ | 指定套餐 ID | `456` |
+| `VORTEXA_PRODUCT_SLUG` | ❌ | 按 slug 选择产品 | `free-nodejs` |
+| `VORTEXA_PRODUCT_NAME` | ❌ | 按名称模糊选择产品 | `node` 或 `python` |
+| `VORTEXA_LIST_PRODUCTS` | ❌ | 设为 `true` 只列出免费产品 ID 和 plan_id，不领取 | `true` |
+| `VORTEXA_DRY_RUN` | ❌ | 设为 `true` 只检查，不提交领取 | `true` |
+| `VORTEXA_LOOP` | ❌ | 默认 `true`，库存满时循环等待继续扫；设为 `false` 只扫一次 | `false` |
+| `VORTEXA_INTERVAL_MIN_SECONDS` | ❌ | 循环最短等待秒数，默认 `30` | `30` |
+| `VORTEXA_INTERVAL_MAX_SECONDS` | ❌ | 循环最长等待秒数，默认 `60` | `60` |
+| `VORTEXA_CONFIRM_DELAY_SECONDS` | ❌ | 领取后等待几秒再确认，默认 `5` | `5` |
+
+---
+
+### ☁️ Oracle Cloud Free Tier 自动抢机 (`oci_free_grab.js`)
+
+> cron: `1,11,21,31,41,51 * * * *`
+
+纯 Node.js 内置模块实现（零第三方依赖），默认针对新加坡区域 (`ap-singapore-1`) 自动重试创建 Always Free 实例。
+
+> ⚠️ **Always Free 额度说明（2026 年 6 月调整后）**：
+> - `VM.Standard.A1.Flex`（ARM）：免费池为每月 **1,500 OCPU 小时 + 9,000 GB 小时**（相当于全月持续运行 **`2 OCPU / 12 GB`**；部分试用期或老 PAYG 账号可手动设为 `4C24G`）。
+> - `VM.Standard.E2.1.Micro`（AMD）：最多 **2 台**（每台 `1/8 OCPU / 1 GB` 内存）。
+> - **块存储 / 启动卷**：总免费池 **200 GB**（所有实例共享）。
+
+| 变量名 | 必填 | 说明 | 示例 |
+|--------|:----:|------|------|
+| `OCI_TENANCY_OCID` | ✅ | 租户 OCID | `ocid1.tenancy.oc1..aaaa...` |
+| `OCI_USER_OCID` | ✅ | 用户 OCID | `ocid1.user.oc1..aaaa...` |
+| `OCI_PRIVATE_KEY` | ✅ | API 私钥 PEM 内容、单行 `\n` 文本、Base64 或文件路径（也可用 `OCI_KEY_FILE` 或 `OCI_CONFIG`） | `-----BEGIN PRIVATE KEY-----\n...` |
+| `OCI_SSH_PUBLIC_KEY` | ✅ | 登录实例用的 SSH 公钥（或 `.pub` 文件路径） | `ssh-ed25519 AAAA...` |
+| `OCI_FINGERPRINT` | ❌ | API 密钥指纹，不填则从私钥自动计算 | `aa:bb:cc:dd:...` |
+| `OCI_KEY_PASSPHRASE` | ❌ | 私钥加密密码（如设置） | `mypassphrase` |
+| `OCI_REGION` | ❌ | 区域代码，默认 `ap-singapore-1` | `ap-singapore-1` |
+| `OCI_COMPARTMENT_ID` | ❌ | 区间 OCID，默认同 `OCI_TENANCY_OCID` | `ocid1.compartment.oc1..aaaa...` |
+| `OCI_SHAPE` | ❌ | 单个目标机型，默认 `VM.Standard.A1.Flex` | `VM.Standard.E2.1.Micro` |
+| `OCI_OCPUS` | ❌ | Flex 机型 CPU 核数，默认 `2`（老账号/试用可设为 `4`） | `2` |
+| `OCI_MEMORY_GB` | ❌ | Flex 机型内存 (GB)，默认 `12`（老账号/试用可设为 `24`） | `12` |
+| `OCI_SHAPES` | ❌ | 多机型候选顺序（优先于 `OCI_SHAPE`） | `VM.Standard.A1.Flex:2:12,VM.Standard.E2.1.Micro` |
+| `OCI_OS` | ❌ | 自动选镜像的操作系统，默认 `Canonical Ubuntu` | `Oracle Linux` |
+| `OCI_OS_VERSION` | ❌ | 指定系统版本（兼容匹配 Minimal 与标准版） | `24.04` |
+| `OCI_IMAGE_ID` | ❌ | 手动指定镜像 OCID（覆盖自动选镜像） | `ocid1.image.oc1...` |
+| `OCI_IMAGE_PREFER_MINIMAL` | ❌ | Minimal 精简系统策略：`auto`（低配自动用 Minimal）/ `true` / `false`，默认 `auto` | `true` |
+| `OCI_PRESET` | ❌ | 快捷预设：`micro2`（2台 `E2.1.Micro` + Minimal + 低配优化）、`all`（ARM+AMD 混合候选） | `micro2` |
+| `OCI_INIT_OPT` | ❌ | 首启自动优化（Swap + BBR + 限制 journald）：`auto`（低配开启）/ `true` / `false`，默认 `auto` | `true` |
+| `OCI_SWAP_MB` | ❌ | 自动创建 Swap 大小 (MB)，默认 `2048`，设为 `0` 关闭 | `2048` |
+| `OCI_ENABLE_BBR` | ❌ | 首启优化中是否开启 TCP BBR，默认 `true` | `false` |
+| `OCI_USER_DATA` | ❌ | 自定义 `cloud-init` 脚本（文本、文件路径或 Base64，覆盖内置优化脚本） | `/ql/data/scripts/init.sh` |
+| `OCI_SUBNET_ID` | ❌ | 手动指定子网 OCID（不填则自动选用公有子网，无子网时自动创建免费 VCN） | `ocid1.subnet.oc1...` |
+| `OCI_BOOT_VOLUME_SIZE_GB` | ❌ | 启动卷大小 (GB)，默认 `50`（Always Free 总上限 200GB） | `50` |
+| `OCI_DISPLAY_NAME` | ❌ | 实例名称，默认 `oci-free-sg` | `oci-free-sg` |
+| `OCI_TARGET_COUNT` | ❌ | 达到几台匹配实例后停止，默认 `1` | `1` |
+| `OCI_LOOP` | ❌ | 缺货时是否循环重试，默认 `true` | `false` |
+| `OCI_INTERVAL_MIN_SECONDS` | ❌ | 每轮最小间隔秒数，默认 `45` | `45` |
+| `OCI_INTERVAL_MAX_SECONDS` | ❌ | 每轮最大间隔秒数，默认 `90` | `90` |
+| `OCI_RATE_LIMIT_WAIT_SECONDS` | ❌ | 触发 429 限流后的退避秒数，默认 `120` | `120` |
+| `OCI_MAX_RUN_MINUTES` | ❌ | 单次任务最长运行分钟数，默认 `9`（配合 10 分钟 cron 防重入；`0` 为无限） | `9` |
+| `OCI_DRY_RUN` | ❌ | 设为 `true` 仅校验配置与输出请求体，不创建实例 | `true` |
+| `OCI_LIST_RESOURCES` | ❌ | 设为 `true` 仅列出可用域、现有实例、子网与推荐镜像 | `true` |
+| `OCI_NOTIFY` | ❌ | 是否在成功/异常终止时通过青龙通知推送，默认 `true` | `false` |
+| `OCI_PROXY` | ❌ | 可选 HTTP/HTTPS 代理地址 | `http://127.0.0.1:7890` |
+
+---
+
 ## 通用环境变量
 
 以下变量对大部分 Python 脚本通用：
