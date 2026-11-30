@@ -197,6 +197,8 @@
 
 纯 Node.js 内置模块实现（零第三方依赖），默认针对新加坡区域 (`ap-singapore-1`) 自动重试创建 Always Free 实例。
 
+> 💡 **429 限流说明**：OCI 的 `CreateInstance` 是**租户级**限流，实测同一租户两次创建请求间隔低于 ~90 秒会返回 `Too many requests for the tenant`，且不同机型、不同可用域共享同一份额度。脚本默认把创建间隔控制在 `135-155` 秒；若仍触发 429，会自动在失败间隔上再加 60 秒作为本次运行的最小间隔，避免把 9 分钟窗口浪费在无效请求上。
+
 > ⚠️ **Always Free 额度说明（2026 年 6 月调整后）**：
 > - `VM.Standard.A1.Flex`（ARM）：免费池为每月 **1,500 OCPU 小时 + 9,000 GB 小时**（相当于全月持续运行 **`2 OCPU / 12 GB`**；部分试用期或老 PAYG 账号可手动设为 `4C24G`）。
 > - `VM.Standard.E2.1.Micro`（AMD）：最多 **2 台**（每台 `1/8 OCPU / 1 GB` 内存）。
@@ -230,8 +232,8 @@
 | `OCI_DISPLAY_NAME` | ❌ | 实例名称，默认 `oci-free-sg` | `oci-free-sg` |
 | `OCI_TARGET_COUNT` | ❌ | 达到几台匹配实例后停止，默认 `1` | `1` |
 | `OCI_LOOP` | ❌ | 缺货时是否循环重试，默认 `true` | `false` |
-| `OCI_INTERVAL_MIN_SECONDS` | ❌ | 每轮最小间隔秒数，默认 `45` | `45` |
-| `OCI_INTERVAL_MAX_SECONDS` | ❌ | 每轮最大间隔秒数，默认 `90` | `90` |
+| `OCI_INTERVAL_MIN_SECONDS` | ❌ | 每轮最小间隔秒数，默认 `135`（低于 ~90 秒会触发 429 限流） | `135` |
+| `OCI_INTERVAL_MAX_SECONDS` | ❌ | 每轮最大间隔秒数，默认 `155` | `155` |
 | `OCI_RATE_LIMIT_WAIT_SECONDS` | ❌ | 触发 429 限流后的退避秒数，默认 `120` | `120` |
 | `OCI_MAX_RUN_MINUTES` | ❌ | 单次任务最长运行分钟数，默认 `9`（配合 10 分钟 cron 防重入；`0` 为无限） | `9` |
 | `OCI_DRY_RUN` | ❌ | 设为 `true` 仅校验配置与输出请求体，不创建实例 | `true` |

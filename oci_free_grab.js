@@ -78,8 +78,9 @@ const settings = {
   targetCount: Math.max(1, toInt(env.OCI_TARGET_COUNT, IS_MICRO2_PRESET ? 2 : 1)),
   stopIfExists: env.OCI_STOP_IF_EXISTS === undefined ? true : isTrue(env.OCI_STOP_IF_EXISTS),
   loop: env.OCI_LOOP === undefined ? true : isTrue(env.OCI_LOOP),
-  intervalMinSeconds: Math.max(5, toInt(env.OCI_INTERVAL_MIN_SECONDS, 45)),
-  intervalMaxSeconds: Math.max(5, toInt(env.OCI_INTERVAL_MAX_SECONDS, 90)),
+  // OCI CreateInstance 为租户级限流：实测间隔 70-90s 会触发 429，130s 以上才稳定返回库存结果
+  intervalMinSeconds: Math.max(5, toInt(env.OCI_INTERVAL_MIN_SECONDS, 135)),
+  intervalMaxSeconds: Math.max(5, toInt(env.OCI_INTERVAL_MAX_SECONDS, 155)),
   rateLimitWaitSeconds: Math.max(30, toInt(env.OCI_RATE_LIMIT_WAIT_SECONDS, 120)),
   maxRunMinutes: Math.max(0, toInt(env.OCI_MAX_RUN_MINUTES, 9)),
   maxAttempts: Math.max(0, toInt(env.OCI_MAX_ATTEMPTS, 0)),
@@ -202,6 +203,8 @@ async function runGrabLoop({
   let pairCursor = 0;
   const triedPairs = new Set();
   let consecutiveRateLimits = 0;
+  let learnedMinGapMs = 0; // 被 429 打回后学习到的最小安全创建间隔（仅本次运行生效）
+  let lastLaunchAt = 0;
   let latestActive = Array.isArray(initialActive) ? [...initialActive] : [];
 
   while (true) {
@@ -256,7 +259,11 @@ async function runGrabLoop({
       displayName: instanceName,
     });
 
-    log(`🔄 [尝试 #${attempt}] AD=${ad} | 机型=${specLabel} | 名称=${instanceName}`);
+    const launchAt = Date.now();
+    const sinceLastLaunchMs = lastLaunchAt > 0 ? launchAt - lastLaunchAt : 0;
+    lastLaunchAt = launchAt;
+    const gapText = sinceLastLaunchMs > 0 ? ` | 距上次创建 ${Math.round(sinceLastLaunchMs / 1000)}s` : '';
+    log(`🔄 [尝试 #${attempt}] AD=${ad} | 机型=${specLabel} | 名称=${instanceName}${gapText}`);
 
     let hitRateLimit = false;
 
@@ -305,6 +312,16 @@ async function runGrabLoop({
       } else if (action === 'rate_limit') {
         hitRateLimit = true;
         consecutiveRateLimits += 1;
+        if (sinceLastLaunchMs > 0) {
+          // 429 说明当前间隔仍不够：在失败间隔上再加 60s 作为本次运行的最小创建间隔
+          const raisedGapMs = Math.min(300000, sinceLastLaunchMs + 60000);
+          if (raisedGapMs > learnedMinGapMs) {
+            learnedMinGapMs = raisedGapMs;
+            log(
+              `📐 [限流学习] 间隔 ${Math.round(sinceLastLaunchMs / 1000)}s 触发 429，本次运行最小创建间隔提升至 ${Math.round(learnedMinGapMs / 1000)}s`,
+            );
+          }
+        }
         if (pairs.length > 1 && consecutiveRateLimits === 1) {
           // 首次限流后保留当前目标，避免始终把长退避后的首个窗口让给前一个机型（相位锁定）
           pairCursor -= 1;
@@ -336,9 +353,14 @@ async function runGrabLoop({
     }
 
     const baseRateWait = settings.rateLimitWaitSeconds + Math.min(180, Math.max(0, consecutiveRateLimits - 1) * 30);
-    const waitSec = hitRateLimit
+    let waitSec = hitRateLimit
       ? baseRateWait + randomInt(5, 25)
       : randomInt(settings.intervalMinSeconds, settings.intervalMaxSeconds);
+
+    const learnedGapSec = Math.ceil(learnedMinGapMs / 1000);
+    if (learnedGapSec > waitSec) {
+      waitSec = learnedGapSec;
+    }
 
     if (maxRunMs > 0 && Date.now() - startTime + waitSec * 1000 >= maxRunMs) {
       log(`⏱️ [结束] 剩余运行时间不足下一次等待 (${waitSec}s)，提前结束以配合 cron`);
