@@ -36,6 +36,7 @@ const ALWAYS_FREE_A1_MAX_OCPUS = 2;
 const ALWAYS_FREE_A1_MAX_MEMORY_GB = 12;
 const ALWAYS_FREE_E2_MAX_INSTANCES = 2;
 const ALWAYS_FREE_STORAGE_GB = 200;
+const OCI_SUBDOMAIN_SERVICES = new Set(['limits']);
 
 const PRESET = (env.OCI_PRESET || '').trim().toLowerCase();
 const IS_MICRO2_PRESET = PRESET === 'micro2' || PRESET === 'low2' || PRESET === 'mini2';
@@ -1065,8 +1066,6 @@ function inferSshUser(imageName) {
   }
   return 'opc';
 }
-
-const OCI_SUBDOMAIN_SERVICES = new Set(['limits']);
 
 function resolveServiceHost(service, region) {
   if (OCI_SUBDOMAIN_SERVICES.has(service)) {
