@@ -220,20 +220,23 @@
 | `OCI_TIER` | ❌ | 账号类型：`free`（默认，`2C12G`）或 `payg`（升级订阅，`4C24G`；也可用 `OCI_PAID=true`） | `payg` |
 | `OCI_OCPUS` | ❌ | Flex 机型 CPU 核数，默认随 `OCI_TIER`（`free` 为 `2`，`payg` 为 `4`） | `4` |
 | `OCI_MEMORY_GB` | ❌ | Flex 机型内存 (GB)，默认随 `OCI_TIER`（`free` 为 `12`，`payg` 为 `24`） | `24` |
-| `OCI_SHAPES` | ❌ | 多机型候选顺序（优先于 `OCI_SHAPE`） | `VM.Standard.A1.Flex:2:12,VM.Standard.E2.1.Micro` |
+| `OCI_SHAPES` | ❌ | 多机型候选顺序（优先于 `OCI_SHAPE`，支持第 4 段可选启动卷 GB） | `VM.Standard.A1.Flex:4:24:100,VM.Standard.E2.1.Micro:::50` |
 | `OCI_OS` | ❌ | 自动选镜像的操作系统，默认 `Canonical Ubuntu` | `Oracle Linux` |
 | `OCI_OS_VERSION` | ❌ | 指定系统版本（兼容匹配 Minimal 与标准版） | `24.04` |
 | `OCI_IMAGE_ID` | ❌ | 手动指定镜像 OCID（覆盖自动选镜像） | `ocid1.image.oc1...` |
 | `OCI_IMAGE_PREFER_MINIMAL` | ❌ | Minimal 精简系统策略：`auto`（低配自动用 Minimal）/ `true` / `false`，默认 `auto` | `true` |
-| `OCI_PRESET` | ❌ | 快捷预设：`micro2`（2台 `E2.1.Micro` + Minimal + 低配优化）、`all`（ARM+AMD 混合候选） | `micro2` |
+| `OCI_PRESET` | ❌ | 快捷预设：`micro2`（2台 `E2.1.Micro`）、`all`（抢满 3 台：1台 ARM `100G` + 2台 AMD `50G`） | `all` |
+| `OCI_STRICT_FREE_QUOTA` | ❌ | 免费配额/存储硬守卫，默认 `true`（防 PAYG 多开或超 `200GB` 扣费；超额且剩余 `>=47GB` 时自动缩容） | `true` |
 | `OCI_INIT_OPT` | ❌ | 首启自动优化（Swap + BBR + 限制 journald）：`auto`（低配开启）/ `true` / `false`，默认 `auto` | `true` |
 | `OCI_SWAP_MB` | ❌ | 自动创建 Swap 大小 (MB)，默认 `2048`，设为 `0` 关闭 | `2048` |
 | `OCI_ENABLE_BBR` | ❌ | 首启优化中是否开启 TCP BBR，默认 `true` | `false` |
 | `OCI_USER_DATA` | ❌ | 自定义 `cloud-init` 脚本（文本、文件路径或 Base64，覆盖内置优化脚本） | `/ql/data/scripts/init.sh` |
 | `OCI_SUBNET_ID` | ❌ | 手动指定子网 OCID（不填则自动选用公有子网，无子网时自动创建免费 VCN） | `ocid1.subnet.oc1...` |
-| `OCI_BOOT_VOLUME_SIZE_GB` | ❌ | 启动卷大小 (GB)，默认 `50`（Always Free 总上限 200GB） | `50` |
+| `OCI_BOOT_VOLUME_SIZE_GB` | ❌ | 全局启动卷大小 (GB)，默认 `50`（`OCI_PRESET=all` 下 `A1.Flex` 默认 `100`、`E2.1.Micro` 默认 `50`） | `50` |
+| `OCI_A1_BOOT_VOLUME_GB` | ❌ | 单独指定 `A1.Flex` (ARM) 启动卷大小 (GB) | `100` |
+| `OCI_E2_BOOT_VOLUME_GB` | ❌ | 单独指定 `E2.1.Micro` (AMD) 启动卷大小 (GB) | `50` |
 | `OCI_DISPLAY_NAME` | ❌ | 实例名称，默认 `oci-free-sg` | `oci-free-sg` |
-| `OCI_TARGET_COUNT` | ❌ | 达到几台匹配实例后停止，默认 `1` | `1` |
+| `OCI_TARGET_COUNT` | ❌ | 达到几台匹配实例后停止（默认：`all` 为 `3`，`micro2` 为 `2`，其余为 `1`） | `3` |
 | `OCI_LOOP` | ❌ | 缺货时是否循环重试，默认 `true` | `false` |
 | `OCI_INTERVAL_MIN_SECONDS` | ❌ | 每轮最小间隔秒数，默认 `135`（低于 ~90 秒会触发 429 限流） | `135` |
 | `OCI_INTERVAL_MAX_SECONDS` | ❌ | 每轮最大间隔秒数，默认 `155` | `155` |

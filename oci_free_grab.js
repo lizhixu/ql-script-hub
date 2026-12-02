@@ -33,6 +33,8 @@ const IS_PAYG =
 const DEFAULT_OCPUS = IS_PAYG ? 4 : 2;
 const DEFAULT_MEMORY_GB = IS_PAYG ? 24 : 12;
 const DEFAULT_BOOT_VOLUME_GB = 50;
+const ALL_PRESET_A1_BOOT_VOLUME_GB = 100;
+const MIN_OCI_BOOT_VOLUME_GB = 47;
 const DEFAULT_SWAP_MB = 2048;
 
 const ALWAYS_FREE_A1_MAX_OCPUS = IS_PAYG ? 4 : 2;
@@ -44,6 +46,8 @@ const OCI_SUBDOMAIN_SERVICES = new Set(['limits']);
 const PRESET = (env.OCI_PRESET || '').trim().toLowerCase();
 const IS_MICRO2_PRESET = PRESET === 'micro2' || PRESET === 'low2' || PRESET === 'mini2';
 const IS_ALL_PRESET = PRESET === 'all' || PRESET === 'both';
+
+const TERMINATING_OR_GONE_STATES = new Set(['TERMINATING', 'TERMINATED']);
 
 const ACTIVE_STATES = new Set([
   'MOVING',
@@ -75,10 +79,16 @@ const settings = {
   swapMb: Math.max(0, toInt(env.OCI_SWAP_MB, DEFAULT_SWAP_MB)),
   enableBbr: env.OCI_ENABLE_BBR === undefined ? true : isTrue(env.OCI_ENABLE_BBR),
   customUserData: (env.OCI_USER_DATA || '').trim(),
-  bootVolumeSizeGb: toInt(env.OCI_BOOT_VOLUME_SIZE_GB, DEFAULT_BOOT_VOLUME_GB),
+  explicitBootVolumeGb: parseOptionalPositiveInt(env.OCI_BOOT_VOLUME_SIZE_GB),
+  a1BootVolumeGb: parseOptionalPositiveInt(env.OCI_A1_BOOT_VOLUME_GB),
+  e2BootVolumeGb: parseOptionalPositiveInt(env.OCI_E2_BOOT_VOLUME_GB),
+  strictFreeQuota: env.OCI_STRICT_FREE_QUOTA === undefined ? true : isTrue(env.OCI_STRICT_FREE_QUOTA),
   assignPublicIp: env.OCI_ASSIGN_PUBLIC_IP === undefined ? true : isTrue(env.OCI_ASSIGN_PUBLIC_IP),
   autoCreateVcn: env.OCI_AUTO_CREATE_VCN === undefined ? true : isTrue(env.OCI_AUTO_CREATE_VCN),
-  targetCount: Math.max(1, toInt(env.OCI_TARGET_COUNT, IS_MICRO2_PRESET ? 2 : 1)),
+  targetCount: Math.max(
+    1,
+    toInt(env.OCI_TARGET_COUNT, IS_ALL_PRESET ? 3 : IS_MICRO2_PRESET ? 2 : 1),
+  ),
   stopIfExists: env.OCI_STOP_IF_EXISTS === undefined ? true : isTrue(env.OCI_STOP_IF_EXISTS),
   loop: env.OCI_LOOP === undefined ? true : isTrue(env.OCI_LOOP),
   // OCI CreateInstance 为租户级限流：实测间隔 70-90s 会触发 429，130s 以上才稳定返回库存结果
@@ -118,7 +128,7 @@ async function main() {
     `🚀 [启动] Oracle Cloud 抢机 | 区域=${auth.region} | 账号=${IS_PAYG ? 'PAYG订阅 (A1免费4C/24G)' : 'Free Tier (A1免费2C/12G)'} | 指纹=${auth.fingerprint}`,
   );
   log(
-    `📋 [目标] ${settings.preset ? `预设=${settings.preset} | ` : ''}机型=${shapes.map(formatShapeSpec).join(' -> ')} | 目标数量=${settings.targetCount} | 名称=${settings.displayName} | Minimal策略=${settings.imagePreferMinimal}`,
+    `📋 [目标] ${settings.preset ? `预设=${settings.preset} | ` : ''}机型=${shapes.map(formatShapePlan).join(' -> ')} | 目标数量=${settings.targetCount} | 严格免费守卫=${settings.strictFreeQuota} | 名称=${settings.displayName} | Minimal策略=${settings.imagePreferMinimal}`,
   );
 
   const ads = await resolveAvailabilityDomains(auth, compartmentId);
@@ -131,8 +141,9 @@ async function main() {
 
   const instances = await listInstances(auth, compartmentId);
   const activeInstances = instances.filter((item) => ACTIVE_STATES.has(item.lifecycleState));
-  printExistingSummary(activeInstances);
-  warnIfExceedsAlwaysFree(shapes, activeInstances);
+  const storageInfo = await getUsedStorageInfo(auth, compartmentId, ads, activeInstances);
+  printExistingSummary(activeInstances, storageInfo);
+  warnIfExceedsAlwaysFree(shapes, activeInstances, storageInfo);
 
   if (settings.listResources) {
     await printDiagnosticResources(auth, compartmentId, shapes);
@@ -144,6 +155,22 @@ async function main() {
   if (settings.stopIfExists && hasReachedTarget(activeInstances, shapes)) {
     log(`✅ [完成] 当前已存在满足条件的实例（目标数 ${settings.targetCount}），跳过本次抢机`);
     return;
+  }
+
+  const initialChecks = shapes.map((spec) => ({
+    spec,
+    check: evaluateCandidateEligibility(spec, activeInstances, storageInfo.totalGb),
+  }));
+  const initialEligible = initialChecks.filter((item) => item.check.eligible);
+  if (settings.strictFreeQuota && !initialEligible.length) {
+    const allComputeFull = initialChecks.every((item) => item.check.reason === 'compute_limit');
+    if (allComputeFull) {
+      log('✅ [完成] 当前账号下目标机型的免费计算额度已全部占满，无需继续抢机');
+      return;
+    }
+    throw new Error(
+      `免费存储空间不足 ${MIN_OCI_BOOT_VOLUME_GB} GB（当前已用 ${storageInfo.totalGb}/${ALWAYS_FREE_STORAGE_GB} GB），为防止超额扣费已停止；请清理孤立启动卷或设 OCI_STRICT_FREE_QUOTA=false`,
+    );
   }
 
   const subnetId = await resolveSubnetId(auth, compartmentId);
@@ -161,15 +188,28 @@ async function main() {
   }
 
   if (settings.dryRun) {
-    const firstKey = formatShapeSpec(shapes[0]);
+    for (const { spec, check } of initialChecks) {
+      if (!check.eligible) {
+        log(`⏭️ [试运行-校验] ${formatShapeSpec(spec)} 将被跳过：${check.detail}`);
+      } else if (check.shrunkFrom) {
+        log(
+          `🔧 [试运行-存储调整] ${formatShapeSpec(spec)} 拟建 ${check.shrunkFrom} GB 超出剩余免费存储，将自动缩容为 ${check.effectiveBootGb} GB`,
+        );
+      } else {
+        log(`✅ [试运行-校验] ${formatShapeSpec(spec)} 可创建，启动卷 ${check.effectiveBootGb} GB`);
+      }
+    }
+    const previewItem = initialEligible[0] || initialChecks[0];
+    const previewKey = formatShapeSpec(previewItem.spec);
     const samplePayload = buildLaunchPayload({
       compartmentId,
       availabilityDomain: ads[0],
       subnetId,
       sshPublicKey,
-      spec: shapes[0],
-      imageId: imageCache.get(firstKey).id,
+      spec: previewItem.spec,
+      imageId: imageCache.get(previewKey).id,
       displayName: buildInstanceName(activeInstances),
+      bootVolumeSizeGb: previewItem.check.effectiveBootGb,
     });
     log(`🧪 [试运行] 配置校验通过，示例请求体：\n${JSON.stringify(samplePayload, null, 2)}`);
     if (samplePayload.metadata?.user_data) {
@@ -188,6 +228,7 @@ async function main() {
     sshPublicKey,
     imageCache,
     initialActive: activeInstances,
+    initialStorageGb: storageInfo.totalGb,
   });
 }
 
@@ -200,6 +241,7 @@ async function runGrabLoop({
   sshPublicKey,
   imageCache,
   initialActive,
+  initialStorageGb,
 }) {
   const startTime = Date.now();
   const maxRunMs = settings.maxRunMinutes > 0 ? settings.maxRunMinutes * 60 * 1000 : 0;
@@ -211,6 +253,7 @@ async function runGrabLoop({
   let learnedMinGapMs = 0; // 被 429 打回后学习到的最小安全创建间隔（仅本次运行生效）
   let lastLaunchAt = 0;
   let latestActive = Array.isArray(initialActive) ? [...initialActive] : [];
+  let latestStorageGb = Number(initialStorageGb || 0);
 
   while (true) {
     if (settings.maxAttempts > 0 && attempt >= settings.maxAttempts) {
@@ -222,23 +265,52 @@ async function runGrabLoop({
       return;
     }
 
-    const activeShapes = shapes.filter((spec) => !disabledShapes.has(formatShapeSpec(spec)));
-    if (!activeShapes.length) {
+    const candidates = [];
+    const blockedChecks = [];
+    for (const spec of shapes) {
+      if (disabledShapes.has(formatShapeSpec(spec))) {
+        continue;
+      }
+      const check = evaluateCandidateEligibility(spec, latestActive, latestStorageGb);
+      if (check.eligible) {
+        candidates.push({ spec, check });
+      } else {
+        blockedChecks.push({ spec, check });
+      }
+    }
+
+    if (!candidates.length) {
+      if (
+        settings.strictFreeQuota &&
+        blockedChecks.length > 0 &&
+        blockedChecks.every((item) => item.check.reason === 'compute_limit')
+      ) {
+        log('✅ [完成] 目标机型的免费计算额度已全部达标，停止抢机');
+        return;
+      }
+      const storageBlocked = blockedChecks.find((item) => item.check.reason === 'storage_limit');
+      if (storageBlocked) {
+        throw new Error(storageBlocked.check.detail);
+      }
       throw new Error('所有配置的目标机型均因配额上限或参数问题无法继续尝试');
     }
 
     const pairs = [];
     for (const ad of ads) {
-      for (const spec of activeShapes) {
-        pairs.push({ ad, spec });
+      for (const candidate of candidates) {
+        pairs.push({ ad, spec: candidate.spec });
       }
     }
 
-    // 每完成一轮整圈后刷新一次现有实例，避免多进程或上次超时成功导致重复创建
+    // 每完成一轮整圈后刷新一次现有实例与真实存储，避免多进程或上次超时成功导致重复创建或超储
     if (attempt > 0 && attempt % pairs.length === 0) {
       latestActive = (await listInstances(auth, compartmentId)).filter((item) =>
         ACTIVE_STATES.has(item.lifecycleState),
       );
+      const refreshedStorage = await getUsedStorageInfo(auth, compartmentId, ads, latestActive);
+      latestStorageGb = refreshedStorage.estimated
+        ? Math.max(latestStorageGb, refreshedStorage.totalGb)
+        : refreshedStorage.totalGb;
       if (settings.stopIfExists && hasReachedTarget(latestActive, shapes)) {
         log('✅ [完成] 检测到目标实例已存在，停止抢机');
         return;
@@ -248,9 +320,19 @@ async function runGrabLoop({
     const index = pairCursor % pairs.length;
     pairCursor += 1;
     const { ad, spec } = pairs[index];
+    const specLabel = formatShapeSpec(spec);
+    const launchCheck = evaluateCandidateEligibility(spec, latestActive, latestStorageGb);
+    if (!launchCheck.eligible) {
+      continue;
+    }
+
+    if (launchCheck.shrunkFrom) {
+      log(
+        `📉 [自动缩容] 当前已用存储 ${latestStorageGb}/${ALWAYS_FREE_STORAGE_GB} GB，将 ${specLabel} 启动卷由 ${launchCheck.shrunkFrom} GB 调整为 ${launchCheck.effectiveBootGb} GB`,
+      );
+    }
 
     attempt += 1;
-    const specLabel = formatShapeSpec(spec);
     triedPairs.add(`${ad}|${specLabel}`);
     const image = imageCache.get(specLabel);
     const instanceName = buildInstanceName(latestActive);
@@ -262,13 +344,16 @@ async function runGrabLoop({
       spec,
       imageId: image.id,
       displayName: instanceName,
+      bootVolumeSizeGb: launchCheck.effectiveBootGb,
     });
 
     const launchAt = Date.now();
     const sinceLastLaunchMs = lastLaunchAt > 0 ? launchAt - lastLaunchAt : 0;
     lastLaunchAt = launchAt;
     const gapText = sinceLastLaunchMs > 0 ? ` | 距上次创建 ${Math.round(sinceLastLaunchMs / 1000)}s` : '';
-    log(`🔄 [尝试 #${attempt}] AD=${ad} | 机型=${specLabel} | 名称=${instanceName}${gapText}`);
+    log(
+      `🔄 [尝试 #${attempt}] AD=${ad} | 机型=${specLabel} | 磁盘=${launchCheck.effectiveBootGb}G | 名称=${instanceName}${gapText}`,
+    );
 
     let hitRateLimit = false;
 
@@ -277,6 +362,7 @@ async function runGrabLoop({
       consecutiveRateLimits = 0;
       log(`🎉 [成功] 实例已创建！OCID=${created.id} | 状态=${created.lifecycleState}`);
       latestActive.push(created);
+      latestStorageGb += launchCheck.effectiveBootGb;
 
       const ipInfo = await waitForInstancePublicIp(auth, compartmentId, created.id);
       const sshUser = inferSshUser(image.displayName);
@@ -290,6 +376,7 @@ async function runGrabLoop({
         `可用域：${ad}`,
         `名称：${created.displayName || instanceName}`,
         `机型：${specLabel}`,
+        `启动卷：${launchCheck.effectiveBootGb} GB（已用存储约 ${latestStorageGb}/${ALWAYS_FREE_STORAGE_GB} GB）`,
         `系统：${image.displayName}`,
         `进度：${matchedNow}/${settings.targetCount}`,
         `OCID：${created.id}`,
@@ -303,8 +390,16 @@ async function runGrabLoop({
         await pushNotify(progressTitle, successLines.join('\n'));
       }
 
-      if (!settings.stopIfExists || hasReachedTarget(latestActive, shapes)) {
-        log(`✅ [完成] 已达成目标数量 (${matchedNow}/${settings.targetCount})，停止抢机`);
+      const remainingFreeCheck =
+        settings.strictFreeQuota &&
+        shapes.every((s) => {
+          if (disabledShapes.has(formatShapeSpec(s))) return true;
+          const c = evaluateCandidateEligibility(s, latestActive, latestStorageGb);
+          return !c.eligible && c.reason === 'compute_limit';
+        });
+
+      if (!settings.stopIfExists || hasReachedTarget(latestActive, shapes) || remainingFreeCheck) {
+        log(`✅ [完成] 已达成目标 (${matchedNow}/${settings.targetCount})，停止抢机`);
         return;
       }
 
@@ -613,10 +708,16 @@ function parseShapesConfig() {
     .map((item) => {
       const parts = item.split(':').map((p) => p.trim());
       const shape = parts[0];
-      const ocpus = parts[1] !== undefined ? toFloat(parts[1], DEFAULT_OCPUS) : DEFAULT_OCPUS;
-      const memoryInGBs =
-        parts[2] !== undefined ? toFloat(parts[2], ocpus * 6) : Math.max(1, ocpus * 6);
-      return buildShapeSpec(shape, ocpus, memoryInGBs);
+      const isFlex = shape.endsWith('.Flex');
+      const ocpus = parts[1] ? toFloat(parts[1], DEFAULT_OCPUS) : DEFAULT_OCPUS;
+      const memoryInGBs = parts[2] ? toFloat(parts[2], ocpus * 6) : Math.max(1, ocpus * 6);
+      const explicitPartBoot =
+        parts[3] !== undefined && parts[3] !== ''
+          ? toInt(parts[3], 0)
+          : !isFlex && parts.length === 2 && parts[1] !== ''
+            ? toInt(parts[1], 0)
+            : 0;
+      return buildShapeSpec(shape, ocpus, memoryInGBs, explicitPartBoot);
     });
 
   if (!specs.length) {
@@ -625,15 +726,45 @@ function parseShapesConfig() {
   return specs;
 }
 
-function buildShapeSpec(shape, ocpus, memoryInGBs) {
+function resolveDefaultBootVolumeGb(shape) {
+  if (shape === 'VM.Standard.A1.Flex') {
+    if (settings.a1BootVolumeGb !== null) {
+      return settings.a1BootVolumeGb;
+    }
+    if (settings.explicitBootVolumeGb !== null) {
+      return settings.explicitBootVolumeGb;
+    }
+    return IS_ALL_PRESET ? ALL_PRESET_A1_BOOT_VOLUME_GB : DEFAULT_BOOT_VOLUME_GB;
+  }
+  if (shape === 'VM.Standard.E2.1.Micro') {
+    if (settings.e2BootVolumeGb !== null) {
+      return settings.e2BootVolumeGb;
+    }
+    if (settings.explicitBootVolumeGb !== null) {
+      return settings.explicitBootVolumeGb;
+    }
+    return DEFAULT_BOOT_VOLUME_GB;
+  }
+  return settings.explicitBootVolumeGb !== null ? settings.explicitBootVolumeGb : DEFAULT_BOOT_VOLUME_GB;
+}
+
+function buildShapeSpec(shape, ocpus, memoryInGBs, explicitBootGb = 0) {
   const isFlex = shape.endsWith('.Flex');
+  const bootVolumeSizeGb =
+    explicitBootGb > 0 ? explicitBootGb : resolveDefaultBootVolumeGb(shape);
   return isFlex
-    ? { shape, isFlex: true, ocpus, memoryInGBs }
-    : { shape, isFlex: false, ocpus: null, memoryInGBs: null };
+    ? { shape, isFlex: true, ocpus, memoryInGBs, bootVolumeSizeGb }
+    : { shape, isFlex: false, ocpus: null, memoryInGBs: null, bootVolumeSizeGb };
 }
 
 function formatShapeSpec(spec) {
   return spec.isFlex ? `${spec.shape} (${spec.ocpus}C/${spec.memoryInGBs}G)` : spec.shape;
+}
+
+function formatShapePlan(spec) {
+  return spec.isFlex
+    ? `${spec.shape} (${spec.ocpus}C/${spec.memoryInGBs}G, ${spec.bootVolumeSizeGb}G盘)`
+    : `${spec.shape} (${spec.bootVolumeSizeGb}G盘)`;
 }
 
 async function resolveAvailabilityDomains(auth, compartmentId) {
@@ -679,23 +810,90 @@ function summarizeAlwaysFreeUsage(activeInstances) {
   return { a1Ocpus, a1Memory, e2Count };
 }
 
-function printExistingSummary(activeInstances) {
+async function getUsedStorageInfo(auth, compartmentId, ads, activeInstances) {
+  try {
+    const bootReqs = (ads || []).map((ad) =>
+      ociJson(
+        auth,
+        'iaas',
+        'GET',
+        `/20160918/bootVolumes?availabilityDomain=${encodeURIComponent(ad)}&compartmentId=${encodeURIComponent(compartmentId)}&limit=100`,
+      ),
+    );
+    const blockReq = ociJson(
+      auth,
+      'iaas',
+      'GET',
+      `/20160918/volumes?compartmentId=${encodeURIComponent(compartmentId)}&limit=100`,
+    );
+    const results = await Promise.all([...bootReqs, blockReq]);
+    const blockRaw = results.pop() || [];
+    const bootRaw = results.flat().filter(Boolean);
+
+    const activeBoots = dedupeActiveVolumes(bootRaw);
+    const activeBlocks = dedupeActiveVolumes(blockRaw);
+    const bootGb = activeBoots.reduce((sum, v) => sum + Number(v.sizeInGBs || 0), 0);
+    const blockGb = activeBlocks.reduce((sum, v) => sum + Number(v.sizeInGBs || 0), 0);
+
+    return {
+      bootGb,
+      blockGb,
+      totalGb: bootGb + blockGb,
+      bootCount: activeBoots.length,
+      blockCount: activeBlocks.length,
+      estimated: false,
+    };
+  } catch (err) {
+    const estGb = (activeInstances || []).length * DEFAULT_BOOT_VOLUME_GB;
+    log(`ℹ️ [存储查询] 跳过真实卷查询，改用实例估算（${err.code || err.message}）`);
+    return {
+      bootGb: estGb,
+      blockGb: 0,
+      totalGb: estGb,
+      bootCount: (activeInstances || []).length,
+      blockCount: 0,
+      estimated: true,
+    };
+  }
+}
+
+function dedupeActiveVolumes(items) {
+  const seen = new Set();
+  const active = [];
+  for (const item of items || []) {
+    if (!item || TERMINATING_OR_GONE_STATES.has(item.lifecycleState)) {
+      continue;
+    }
+    if (item.id) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+    }
+    active.push(item);
+  }
+  return active;
+}
+
+function printExistingSummary(activeInstances, storageInfo) {
   if (!activeInstances.length) {
     log('📦 [现有实例] 当前区间内暂无运行中/创建中的实例');
-    return;
-  }
-
-  for (const inst of activeInstances) {
-    const ocpus = inst.shapeConfig?.ocpus;
-    const mem = inst.shapeConfig?.memoryInGBs;
-    const specText = ocpus ? `${inst.shape} (${ocpus}C/${mem}G)` : inst.shape;
-    log(`📦 [现有实例] ${inst.displayName} | ${specText} | ${inst.lifecycleState} | ${inst.availabilityDomain}`);
+  } else {
+    for (const inst of activeInstances) {
+      const ocpus = inst.shapeConfig?.ocpus;
+      const mem = inst.shapeConfig?.memoryInGBs;
+      const specText = ocpus ? `${inst.shape} (${ocpus}C/${mem}G)` : inst.shape;
+      log(`📦 [现有实例] ${inst.displayName} | ${specText} | ${inst.lifecycleState} | ${inst.availabilityDomain}`);
+    }
   }
 
   const usage = summarizeAlwaysFreeUsage(activeInstances);
   log(
-    `📊 [Always Free 参考已用] A1.Flex=${usage.a1Ocpus}/${ALWAYS_FREE_A1_MAX_OCPUS} OCPU, ${usage.a1Memory}/${ALWAYS_FREE_A1_MAX_MEMORY_GB} GB | E2.1.Micro=${usage.e2Count}/${ALWAYS_FREE_E2_MAX_INSTANCES} 台 | 存储免费池=${ALWAYS_FREE_STORAGE_GB} GB`,
+    `📊 [Always Free 参考已用] A1.Flex=${usage.a1Ocpus}/${ALWAYS_FREE_A1_MAX_OCPUS} OCPU, ${usage.a1Memory}/${ALWAYS_FREE_A1_MAX_MEMORY_GB} GB | E2.1.Micro=${usage.e2Count}/${ALWAYS_FREE_E2_MAX_INSTANCES} 台 | 存储=${storageInfo.totalGb}/${ALWAYS_FREE_STORAGE_GB} GB${storageInfo.estimated ? ' (估算)' : ` (启动卷 ${storageInfo.bootCount} 块=${storageInfo.bootGb}G + 块存储 ${storageInfo.blockCount} 块=${storageInfo.blockGb}G)`}`,
   );
+  if (!storageInfo.estimated && storageInfo.bootCount > activeInstances.length) {
+    log(
+      `⚠️ [孤立存储提醒] 检测到启动卷数量 (${storageInfo.bootCount}) 多于当前实例数 (${activeInstances.length})，可能存在删机未删盘的残留启动卷，它们同样占用 200 GB 免费额度`,
+    );
+  }
 }
 
 async function printServiceLimitsSummary(auth) {
@@ -731,12 +929,62 @@ async function printServiceLimitsSummary(auth) {
   }
 }
 
-function warnIfExceedsAlwaysFree(shapes, activeInstances) {
+function evaluateCandidateEligibility(spec, activeInstances, usedStorageGb) {
+  const usage = summarizeAlwaysFreeUsage(activeInstances);
+  const desiredBootGb = Number(spec.bootVolumeSizeGb || 0);
+
+  if (!settings.strictFreeQuota) {
+    return { eligible: true, effectiveBootGb: desiredBootGb, shrunkFrom: null };
+  }
+
+  if (spec.shape === 'VM.Standard.A1.Flex') {
+    if (
+      usage.a1Ocpus + spec.ocpus > ALWAYS_FREE_A1_MAX_OCPUS ||
+      usage.a1Memory + spec.memoryInGBs > ALWAYS_FREE_A1_MAX_MEMORY_GB
+    ) {
+      return {
+        eligible: false,
+        reason: 'compute_limit',
+        detail: `A1.Flex 已用 ${usage.a1Ocpus}C/${usage.a1Memory}G，再建 ${spec.ocpus}C/${spec.memoryInGBs}G 将超出免费上限 (${ALWAYS_FREE_A1_MAX_OCPUS}C/${ALWAYS_FREE_A1_MAX_MEMORY_GB}G)`,
+      };
+    }
+  } else if (spec.shape === 'VM.Standard.E2.1.Micro') {
+    if (usage.e2Count + 1 > ALWAYS_FREE_E2_MAX_INSTANCES) {
+      return {
+        eligible: false,
+        reason: 'compute_limit',
+        detail: `E2.1.Micro 已用 ${usage.e2Count}/${ALWAYS_FREE_E2_MAX_INSTANCES} 台免费上限`,
+      };
+    }
+  }
+
+  if (desiredBootGb > 0 && usedStorageGb + desiredBootGb > ALWAYS_FREE_STORAGE_GB) {
+    const remainingStorageGb = Math.max(0, ALWAYS_FREE_STORAGE_GB - usedStorageGb);
+    if (remainingStorageGb >= MIN_OCI_BOOT_VOLUME_GB) {
+      return {
+        eligible: true,
+        effectiveBootGb: Math.floor(remainingStorageGb),
+        shrunkFrom: desiredBootGb,
+        remainingStorageGb: Math.floor(remainingStorageGb),
+      };
+    }
+    return {
+      eligible: false,
+      reason: 'storage_limit',
+      detail: `免费块存储已用 ${usedStorageGb}/${ALWAYS_FREE_STORAGE_GB} GB，仅剩 ${Math.floor(remainingStorageGb)} GB（不足最小启动卷 ${MIN_OCI_BOOT_VOLUME_GB} GB）`,
+    };
+  }
+
+  return { eligible: true, effectiveBootGb: desiredBootGb, shrunkFrom: null };
+}
+
+function warnIfExceedsAlwaysFree(shapes, activeInstances, storageInfo) {
   const usage = summarizeAlwaysFreeUsage(activeInstances);
   const tierLabel = IS_PAYG ? 'PAYG 订阅免费池' : '2026 Always Free 免费池';
   const riskHint = IS_PAYG
     ? '升级订阅后超额部分会产生真实扣费，请确认是否已设置预算告警'
     : '若非试用期或已升级订阅，可能触发 LimitExceeded 或在试用期后停机/计费';
+  const modeHint = settings.strictFreeQuota ? '（已启用严格免费守卫，将自动跳过/缩容以防超额）' : '';
 
   for (const spec of shapes) {
     if (spec.shape === 'VM.Standard.A1.Flex') {
@@ -745,23 +993,20 @@ function warnIfExceedsAlwaysFree(shapes, activeInstances) {
         usage.a1Memory + spec.memoryInGBs > ALWAYS_FREE_A1_MAX_MEMORY_GB
       ) {
         log(
-          `⚠️ [额度提示] ${formatShapeSpec(spec)} 叠加现有实例将超出 ${tierLabel} (${ALWAYS_FREE_A1_MAX_OCPUS}C/${ALWAYS_FREE_A1_MAX_MEMORY_GB}G)；${riskHint}`,
+          `⚠️ [额度提示] ${formatShapeSpec(spec)} 叠加现有实例将超出 ${tierLabel} (${ALWAYS_FREE_A1_MAX_OCPUS}C/${ALWAYS_FREE_A1_MAX_MEMORY_GB}G)；${riskHint}${modeHint}`,
         );
       }
     } else if (spec.shape === 'VM.Standard.E2.1.Micro') {
       if (usage.e2Count + 1 > ALWAYS_FREE_E2_MAX_INSTANCES) {
         log(
-          `⚠️ [额度提示] ${spec.shape} 叠加现有实例 (${usage.e2Count} 台) 将超出 Always Free 上限 (${ALWAYS_FREE_E2_MAX_INSTANCES} 台)；${riskHint}`,
+          `⚠️ [额度提示] ${spec.shape} 叠加现有实例 (${usage.e2Count} 台) 将超出 Always Free 上限 (${ALWAYS_FREE_E2_MAX_INSTANCES} 台)；${riskHint}${modeHint}`,
         );
       }
     }
-  }
 
-  if (settings.bootVolumeSizeGb > 0) {
-    const estimatedTotalStorageGb = (activeInstances.length + 1) * settings.bootVolumeSizeGb;
-    if (estimatedTotalStorageGb > ALWAYS_FREE_STORAGE_GB) {
+    if (spec.bootVolumeSizeGb > 0 && storageInfo.totalGb + spec.bootVolumeSizeGb > ALWAYS_FREE_STORAGE_GB) {
       log(
-        `⚠️ [存储提示] 新建后总启动卷估算约 ${estimatedTotalStorageGb} GB，将超出 ${ALWAYS_FREE_STORAGE_GB} GB 免费块存储额度；${riskHint}`,
+        `⚠️ [存储提示] 当前已占 ${storageInfo.totalGb} GB，叠加 ${formatShapeSpec(spec)} 拟配 ${spec.bootVolumeSizeGb} GB 将超出 ${ALWAYS_FREE_STORAGE_GB} GB 免费额度；${riskHint}${modeHint}`,
       );
     }
   }
@@ -1019,13 +1264,16 @@ function buildLaunchPayload({
   spec,
   imageId,
   displayName,
+  bootVolumeSizeGb,
 }) {
+  const effectiveBootGb =
+    bootVolumeSizeGb !== undefined ? bootVolumeSizeGb : spec.bootVolumeSizeGb;
   const sourceDetails = {
     sourceType: 'image',
     imageId,
   };
-  if (settings.bootVolumeSizeGb > 0) {
-    sourceDetails.bootVolumeSizeInGBs = settings.bootVolumeSizeGb;
+  if (effectiveBootGb > 0) {
+    sourceDetails.bootVolumeSizeInGBs = effectiveBootGb;
   }
 
   const metadata = {
@@ -1336,6 +1584,15 @@ function toInt(value, fallback) {
 function toFloat(value, fallback) {
   const parsed = Number.parseFloat(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseOptionalPositiveInt(value) {
+  const text = String(value || '').trim();
+  if (!text) {
+    return null;
+  }
+  const parsed = Number.parseInt(text, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 function isTrue(value) {
