@@ -199,10 +199,12 @@
 
 > 💡 **429 限流说明**：OCI 的 `CreateInstance` 是**租户级**限流，实测同一租户两次创建请求间隔低于 ~90 秒会返回 `Too many requests for the tenant`，且不同机型、不同可用域共享同一份额度。脚本默认把创建间隔控制在 `135-155` 秒；若仍触发 429，会自动在失败间隔上再加 60 秒作为本次运行的最小间隔，避免把 9 分钟窗口浪费在无效请求上。
 
-> ⚠️ **Always Free 额度说明（2026 年 6 月调整后）**：
-> - `VM.Standard.A1.Flex`（ARM）：免费池为每月 **1,500 OCPU 小时 + 9,000 GB 小时**（相当于全月持续运行 **`2 OCPU / 12 GB`**；部分试用期或老 PAYG 账号可手动设为 `4C24G`）。
+> ⚠️ **Always Free 额度说明（免费号 vs 升级 PAYG 订阅）**：
+> - `VM.Standard.A1.Flex`（ARM）：
+>   - **纯免费账号 (Free Tier)**：每月 **1,500 OCPU 小时 + 9,000 GB 小时**（相当于全月 **`2 OCPU / 12 GB`**）。
+>   - **升级即用即付订阅 (Pay-As-You-Go)**：保留每月 **3,000 OCPU 小时 + 18,000 GB 小时**（相当于全月 **`4 OCPU / 24 GB`**），且硬件优先级更高、不受低负载闲置回收影响；设置 `OCI_TIER=payg` 即可按 `4C24G` 抢机（注意超额会真实扣费，建议开启 1 美元预算告警）。
 > - `VM.Standard.E2.1.Micro`（AMD）：最多 **2 台**（每台 `1/8 OCPU / 1 GB` 内存）。
-> - **块存储 / 启动卷**：总免费池 **200 GB**（所有实例共享）。
+> - **块存储 / 启动卷**：总免费池 **200 GB**（所有实例共享）；**出站流量**：每月 **10 TB**。
 
 | 变量名 | 必填 | 说明 | 示例 |
 |--------|:----:|------|------|
@@ -215,8 +217,9 @@
 | `OCI_REGION` | ❌ | 区域代码，默认 `ap-singapore-1` | `ap-singapore-1` |
 | `OCI_COMPARTMENT_ID` | ❌ | 区间 OCID，默认同 `OCI_TENANCY_OCID` | `ocid1.compartment.oc1..aaaa...` |
 | `OCI_SHAPE` | ❌ | 单个目标机型，默认 `VM.Standard.A1.Flex` | `VM.Standard.E2.1.Micro` |
-| `OCI_OCPUS` | ❌ | Flex 机型 CPU 核数，默认 `2`（老账号/试用可设为 `4`） | `2` |
-| `OCI_MEMORY_GB` | ❌ | Flex 机型内存 (GB)，默认 `12`（老账号/试用可设为 `24`） | `12` |
+| `OCI_TIER` | ❌ | 账号类型：`free`（默认，`2C12G`）或 `payg`（升级订阅，`4C24G`；也可用 `OCI_PAID=true`） | `payg` |
+| `OCI_OCPUS` | ❌ | Flex 机型 CPU 核数，默认随 `OCI_TIER`（`free` 为 `2`，`payg` 为 `4`） | `4` |
+| `OCI_MEMORY_GB` | ❌ | Flex 机型内存 (GB)，默认随 `OCI_TIER`（`free` 为 `12`，`payg` 为 `24`） | `24` |
 | `OCI_SHAPES` | ❌ | 多机型候选顺序（优先于 `OCI_SHAPE`） | `VM.Standard.A1.Flex:2:12,VM.Standard.E2.1.Micro` |
 | `OCI_OS` | ❌ | 自动选镜像的操作系统，默认 `Canonical Ubuntu` | `Oracle Linux` |
 | `OCI_OS_VERSION` | ❌ | 指定系统版本（兼容匹配 Minimal 与标准版） | `24.04` |

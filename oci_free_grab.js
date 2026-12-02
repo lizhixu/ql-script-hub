@@ -26,14 +26,17 @@ const env = process.env;
 const DEFAULT_REGION = 'ap-singapore-1';
 const DEFAULT_OS = 'Canonical Ubuntu';
 const DEFAULT_SHAPE = 'VM.Standard.A1.Flex';
-// 2026年6月起 OCI Always Free A1.Flex 免费池调整为 1500 OCPU小时 / 9000 GB小时（即 2C12G 满月）
-const DEFAULT_OCPUS = 2;
-const DEFAULT_MEMORY_GB = 12;
+const IS_PAYG =
+  /^(payg|paygo|paid|sub|subscription)$/i.test((env.OCI_TIER || '').trim()) ||
+  isTrue(env.OCI_PAID);
+// 2026年6月起：纯免费号 A1.Flex 免费池为 2C12G (1500 OCPU小时)；升级 PAYG 订阅号保留 4C24G (3000 OCPU小时)
+const DEFAULT_OCPUS = IS_PAYG ? 4 : 2;
+const DEFAULT_MEMORY_GB = IS_PAYG ? 24 : 12;
 const DEFAULT_BOOT_VOLUME_GB = 50;
 const DEFAULT_SWAP_MB = 2048;
 
-const ALWAYS_FREE_A1_MAX_OCPUS = 2;
-const ALWAYS_FREE_A1_MAX_MEMORY_GB = 12;
+const ALWAYS_FREE_A1_MAX_OCPUS = IS_PAYG ? 4 : 2;
+const ALWAYS_FREE_A1_MAX_MEMORY_GB = IS_PAYG ? 24 : 12;
 const ALWAYS_FREE_E2_MAX_INSTANCES = 2;
 const ALWAYS_FREE_STORAGE_GB = 200;
 const OCI_SUBDOMAIN_SERVICES = new Set(['limits']);
@@ -111,7 +114,9 @@ async function main() {
   const compartmentId = settings.compartmentId || auth.tenancyId;
   const shapes = parseShapesConfig();
 
-  log(`🚀 [启动] Oracle Cloud Free Tier 抢机 | 区域=${auth.region} | 指纹=${auth.fingerprint}`);
+  log(
+    `🚀 [启动] Oracle Cloud 抢机 | 区域=${auth.region} | 账号=${IS_PAYG ? 'PAYG订阅 (A1免费4C/24G)' : 'Free Tier (A1免费2C/12G)'} | 指纹=${auth.fingerprint}`,
+  );
   log(
     `📋 [目标] ${settings.preset ? `预设=${settings.preset} | ` : ''}机型=${shapes.map(formatShapeSpec).join(' -> ')} | 目标数量=${settings.targetCount} | 名称=${settings.displayName} | Minimal策略=${settings.imagePreferMinimal}`,
   );
@@ -728,6 +733,10 @@ async function printServiceLimitsSummary(auth) {
 
 function warnIfExceedsAlwaysFree(shapes, activeInstances) {
   const usage = summarizeAlwaysFreeUsage(activeInstances);
+  const tierLabel = IS_PAYG ? 'PAYG 订阅免费池' : '2026 Always Free 免费池';
+  const riskHint = IS_PAYG
+    ? '升级订阅后超额部分会产生真实扣费，请确认是否已设置预算告警'
+    : '若非试用期或已升级订阅，可能触发 LimitExceeded 或在试用期后停机/计费';
 
   for (const spec of shapes) {
     if (spec.shape === 'VM.Standard.A1.Flex') {
@@ -736,15 +745,24 @@ function warnIfExceedsAlwaysFree(shapes, activeInstances) {
         usage.a1Memory + spec.memoryInGBs > ALWAYS_FREE_A1_MAX_MEMORY_GB
       ) {
         log(
-          `⚠️ [额度提示] ${formatShapeSpec(spec)} 叠加现有实例将超出 2026 Always Free 免费池 (${ALWAYS_FREE_A1_MAX_OCPUS}C/${ALWAYS_FREE_A1_MAX_MEMORY_GB}G)；若非试用期或保留老额度，可能触发 LimitExceeded 或在试用期后停机/计费`,
+          `⚠️ [额度提示] ${formatShapeSpec(spec)} 叠加现有实例将超出 ${tierLabel} (${ALWAYS_FREE_A1_MAX_OCPUS}C/${ALWAYS_FREE_A1_MAX_MEMORY_GB}G)；${riskHint}`,
         );
       }
     } else if (spec.shape === 'VM.Standard.E2.1.Micro') {
       if (usage.e2Count + 1 > ALWAYS_FREE_E2_MAX_INSTANCES) {
         log(
-          `⚠️ [额度提示] ${spec.shape} 叠加现有实例 (${usage.e2Count} 台) 将超出 Always Free 上限 (${ALWAYS_FREE_E2_MAX_INSTANCES} 台)`,
+          `⚠️ [额度提示] ${spec.shape} 叠加现有实例 (${usage.e2Count} 台) 将超出 Always Free 上限 (${ALWAYS_FREE_E2_MAX_INSTANCES} 台)；${riskHint}`,
         );
       }
+    }
+  }
+
+  if (settings.bootVolumeSizeGb > 0) {
+    const estimatedTotalStorageGb = (activeInstances.length + 1) * settings.bootVolumeSizeGb;
+    if (estimatedTotalStorageGb > ALWAYS_FREE_STORAGE_GB) {
+      log(
+        `⚠️ [存储提示] 新建后总启动卷估算约 ${estimatedTotalStorageGb} GB，将超出 ${ALWAYS_FREE_STORAGE_GB} GB 免费块存储额度；${riskHint}`,
+      );
     }
   }
 }
